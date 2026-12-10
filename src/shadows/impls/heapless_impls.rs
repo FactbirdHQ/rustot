@@ -370,12 +370,31 @@ impl<K: Eq, D, const N: usize> From<heapless::LinearMap<K, Patch<D>, N>>
     }
 }
 
-impl<K: Eq + serde::Serialize, R: serde::Serialize, const N: usize> ReportedFields
-    for ReportedLinearMap<K, R, N>
+impl<K: Eq + serde::Serialize + core::fmt::Display, R: ReportedFields, const N: usize>
+    ReportedFields for ReportedLinearMap<K, R, N>
 {
     const FIELD_NAMES: &'static [&'static str] = &[];
 
     fn serialize_into_map<S: SerializeMap>(&self, _map: &mut S) -> Result<(), S::Error> {
+        Ok(())
+    }
+
+    // Entries live under `/{key}`, matching `KVPersist::persist_to_kv`.
+    #[cfg(feature = "shadows_kv_persist")]
+    async fn persist_nested_report_only<K2: KVStore, const KEY_LEN: usize>(
+        &self,
+        key_buf: &mut heapless::String<KEY_LEN>,
+        kv: &K2,
+    ) -> Result<(), KvError<K2::Error>> {
+        for (key, value) in self.0.iter() {
+            if let Patch::Set(value) = value {
+                let saved_len = key_buf.len();
+                let _ = key_buf.push_str("/");
+                let _ = core::fmt::Write::write_fmt(key_buf, format_args!("{}", key));
+                value.persist_nested_report_only(key_buf, kv).await?;
+                key_buf.truncate(saved_len);
+            }
+        }
         Ok(())
     }
 }

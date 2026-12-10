@@ -103,7 +103,8 @@ struct FieldCodegen {
     /// ReportedDiff::diff() arm for this field
     reported_diff_arm: TokenStream,
 
-    /// persist_report_only() arm for report_only(persist) fields (None otherwise)
+    /// persist_report_only() arm: writes a report_only(persist) field, or walks
+    /// into a child node for nested ones (None otherwise)
     persist_report_only_arm: Option<TokenStream>,
     /// persist_reported_kv() arm — every field in the KV layout (None for transient report_only)
     persist_reported_kv_arm: Option<TokenStream>,
@@ -516,11 +517,22 @@ fn process_field(field: &syn::Field, krate: &TokenStream) -> syn::Result<FieldCo
     // against the decomposed `load_from_kv`.
     let reported_persist_arm =
         reported_persist_arm(krate, &serde_name, field_name, field_ty, is_leaf, &attrs);
-    // Entry point: only `report_only(persist)` fields.
+    // Entry point: `report_only(persist)` fields, plus a walk into child nodes
+    // so a nested one (e.g. inside a map entry) is saved too.
     let persist_report_only_arm = if attrs.is_report_only_persist() {
         Some(reported_persist_arm.clone())
-    } else {
+    } else if attrs.is_report_only() || is_leaf || is_flatten {
         None
+    } else {
+        let field_kv_path = format!("/{}", serde_name);
+        Some(quote! {
+            if let Some(ref val) = self.#field_name {
+                let __saved_len = __key_buf.len();
+                let _ = __key_buf.push_str(#field_kv_path);
+                #krate::shadows::ReportedFields::persist_nested_report_only(val, __key_buf, __kv).await?;
+                __key_buf.truncate(__saved_len);
+            }
+        })
     };
     // Recursive walker: every field in the KV layout (all but transient report_only).
     let persist_reported_kv_arm = if attrs.is_report_only() && !attrs.is_report_only_persist() {
@@ -1173,6 +1185,17 @@ pub(crate) fn generate_struct_code(
         };
         quote! {
             #persist_report_only_entry
+
+            fn persist_nested_report_only<__K: #krate::shadows::KVStore, const KEY_LEN: usize>(
+                &self,
+                __key_buf: &mut #krate::__macro_support::heapless::String<KEY_LEN>,
+                __kv: &__K,
+            ) -> impl ::core::future::Future<Output = Result<(), #krate::shadows::KvError<__K::Error>>> {
+                async move {
+                    #(#persist_report_only_arms)*
+                    Ok(())
+                }
+            }
 
             fn persist_reported_kv<__K: #krate::shadows::KVStore, const KEY_LEN: usize>(
                 &self,

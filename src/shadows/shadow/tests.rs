@@ -810,6 +810,67 @@ async fn test_report_only_persist_nested_enum_roundtrips_and_merges() {
     assert_eq!(load(&kv, prefix).await, NodeMode::Idle);
 }
 
+// A `report_only(persist)` field nested in a map entry must be saved too, not
+// only ones on the root.
+#[shadow_node]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+struct NetEntry {
+    name: heapless::String<8>,
+    #[shadow_attr(report_only(persist))]
+    verified: bool,
+}
+
+#[shadow_root(name = "nested_persist")]
+#[derive(Clone, Default, Serialize, Deserialize)]
+struct NestedPersistShadow {
+    nets: heapless::LinearMap<u8, NetEntry, 2>,
+}
+
+#[tokio::test]
+async fn test_report_only_persist_nested_in_map_entry() {
+    use crate::shadows::impls::ReportedLinearMap;
+    use crate::shadows::{KVPersist, Patch, ReportedFields};
+
+    let kv = FileKVStore::temp().unwrap();
+    let prefix = "nested_persist";
+
+    let mut state = NestedPersistShadow::default();
+    state
+        .nets
+        .insert(
+            0,
+            NetEntry {
+                name: "lab".try_into().unwrap(),
+                verified: false,
+            },
+        )
+        .unwrap();
+    let mut kb = heapless::String::<64>::new();
+    kb.push_str(prefix).unwrap();
+    state.persist_to_kv(&mut kb, &kv).await.unwrap();
+
+    let mut nets = heapless::LinearMap::new();
+    let _ = nets.insert(
+        0u8,
+        Patch::Set(ReportedNetEntry {
+            name: None,
+            verified: Some(true),
+        }),
+    );
+    let reported = ReportedNestedPersistShadow {
+        nets: Some(ReportedLinearMap(nets)),
+    };
+    reported.persist_report_only(prefix, &kv).await.unwrap();
+
+    let mut loaded = NestedPersistShadow::default();
+    let mut kb = heapless::String::<64>::new();
+    kb.push_str(prefix).unwrap();
+    loaded.load_from_kv(&mut kb, &kv).await.unwrap();
+    let entry = loaded.nets.get(&0).unwrap();
+    assert!(entry.verified, "nested report_only(persist) was not saved");
+    assert_eq!(entry.name, "lab");
+}
+
 #[shadow_root(name = "wifi")]
 #[derive(Clone, Default, Serialize, Deserialize)]
 struct WifiCfg {
