@@ -282,6 +282,18 @@ pub trait ReportedFields: Serialize {
         core::future::ready(Ok(()))
     }
 
+    /// Like [`persist_report_only`](Self::persist_report_only), but for a
+    /// subtree at `key_buf`, so a parent can reach nested `report_only(persist)`
+    /// fields. Default is a no-op for types that cannot hold one.
+    #[cfg(feature = "shadows_kv_persist")]
+    fn persist_nested_report_only<K: KVStore, const KEY_LEN: usize>(
+        &self,
+        _key_buf: &mut heapless::String<KEY_LEN>,
+        _kv: &K,
+    ) -> impl core::future::Future<Output = Result<(), KvError<K::Error>>> {
+        core::future::ready(Ok(()))
+    }
+
     /// Persist this `Reported` subtree to KV, decomposed and skip-`None`, matching
     /// the State `KVPersist::persist_to_kv` key layout. A `None` field keeps its
     /// prior KV value, so a partial report merges with prior state at load.

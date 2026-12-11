@@ -1162,6 +1162,7 @@ pub(crate) fn generate_adjacently_tagged_enum_code(
     let persist_reported_kv_method = {
         let mut variant_name_arms = Vec::new();
         let mut inner_persist_arms = Vec::new();
+        let mut nested_report_only_arms = Vec::new();
         for (variant, serde_name) in variants.iter().zip(variant_names.iter()) {
             let variant_ident = &variant.ident;
             match &variant.fields {
@@ -1169,6 +1170,7 @@ pub(crate) fn generate_adjacently_tagged_enum_code(
                     variant_name_arms
                         .push(quote! { #reported_name::#variant_ident => #serde_name, });
                     inner_persist_arms.push(quote! { #reported_name::#variant_ident => {} });
+                    nested_report_only_arms.push(quote! { #reported_name::#variant_ident => {} });
                 }
                 Fields::Unnamed(fields) if fields.unnamed.len() == 1 => {
                     let variant_path = format!("/{}", serde_name);
@@ -1182,11 +1184,32 @@ pub(crate) fn generate_adjacently_tagged_enum_code(
                             __key_buf.truncate(__saved_len);
                         }
                     });
+                    nested_report_only_arms.push(quote! {
+                        #reported_name::#variant_ident(ref __inner) => {
+                            let __saved_len = __key_buf.len();
+                            let _ = __key_buf.push_str(#variant_path);
+                            #krate::shadows::ReportedFields::persist_nested_report_only(__inner, __key_buf, __kv).await?;
+                            __key_buf.truncate(__saved_len);
+                        }
+                    });
                 }
                 _ => {}
             }
         }
         quote! {
+            fn persist_nested_report_only<__K: #krate::shadows::KVStore, const KEY_LEN: usize>(
+                &self,
+                __key_buf: &mut #krate::__macro_support::heapless::String<KEY_LEN>,
+                __kv: &__K,
+            ) -> impl ::core::future::Future<Output = Result<(), #krate::shadows::KvError<__K::Error>>> {
+                async move {
+                    match self {
+                        #(#nested_report_only_arms)*
+                    }
+                    Ok(())
+                }
+            }
+
             fn persist_reported_kv<__K: #krate::shadows::KVStore, const KEY_LEN: usize>(
                 &self,
                 __key_buf: &mut #krate::__macro_support::heapless::String<KEY_LEN>,
