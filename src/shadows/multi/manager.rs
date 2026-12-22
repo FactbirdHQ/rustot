@@ -339,7 +339,11 @@ where
                     .insert(id.to_string(), version);
             }
 
-            self.report(id, state.clone().into_reported()).await?;
+            let cleanup = delta_response
+                .state
+                .as_ref()
+                .and_then(|delta| state.desired_cleanup(delta));
+            self.report(id, cleanup, state.into_reported()).await?;
 
             if !self.shadow_ids.read().await.contains(id) {
                 self.add_shadow_id(id).await;
@@ -439,8 +443,9 @@ where
                 .await
                 .insert(id.to_string(), version);
         }
-        if delta_state.delta.is_some() {
-            self.report(id, state.clone().into_reported()).await?;
+        if let Some(ref delta) = delta_state.delta {
+            let cleanup = state.desired_cleanup(delta);
+            self.report(id, cleanup, state.into_reported()).await?;
         }
 
         Ok((state, delta_state.delta))
@@ -476,7 +481,7 @@ where
         }
 
         let reported: T::Reported = reported.into();
-        let response = self.report(id, reported).await?;
+        let response = self.report(id, None, reported).await?;
 
         let prefix = Self::shadow_name(id);
         if let Some(ref delta) = response.delta {
@@ -655,18 +660,20 @@ where
     // Private Helpers
     // =========================================================================
 
-    /// Report state for a specific shadow (update reported).
+    /// Report state for a specific shadow (update reported), along with any
+    /// [`desired_cleanup`](crate::shadows::ShadowNode::desired_cleanup).
     async fn report(
         &self,
         id: &str,
+        desired: Option<T::Delta>,
         reported: T::Reported,
     ) -> MultiShadowResult<DeltaState<T::Delta, T::Delta>> {
         let shadow_name = Self::shadow_name(id);
         let client_token = uuid::Uuid::new_v4().to_string();
 
-        let request: Request<'_, T, T::Reported> = Request {
+        let request: Request<'_, T::Delta, T::Reported> = Request {
             state: RequestState {
-                desired: None,
+                desired,
                 reported: Some(reported),
             },
             client_token: Some(&client_token),
@@ -903,6 +910,95 @@ mod tests {
             .unwrap();
         assert_eq!(parsed.unwrap().2.unwrap().value, Some(3));
         assert_eq!(cloud.gets(), 0, "applied directly, no resync");
+    }
+
+    #[shadow_node]
+    #[derive(Clone, Default, Debug, PartialEq, Serialize, Deserialize, MaxSize)]
+    struct Template {
+        id: u32,
+        version: u32,
+    }
+
+    #[shadow_node]
+    #[derive(Clone, Default, Debug, PartialEq, Serialize, Deserialize, MaxSize)]
+    struct Delivered {
+        #[shadow_attr(report_only)]
+        applied: u32,
+    }
+
+    #[shadow_node]
+    #[derive(Clone, Default, Debug, PartialEq, Serialize, Deserialize, MaxSize)]
+    #[serde(tag = "type", content = "config", rename_all = "lowercase")]
+    enum Mode {
+        #[default]
+        Custom,
+        Managed(Template),
+        Delivered(Delivered),
+    }
+
+    #[shadow_node]
+    #[derive(Clone, Default, Debug, PartialEq, Serialize, Deserialize, MaxSize)]
+    struct ModeFlow {
+        mode: Mode,
+    }
+
+    impl MultiShadowRoot for ModeFlow {
+        const PATTERN: &'static str = "flow-";
+    }
+
+    fn desired_of_last_update(cloud: &FakeCloud) -> serde_json::Value {
+        let update = cloud.updates().pop().unwrap();
+        let update: serde_json::Value = serde_json::from_str(&update).unwrap();
+        update["state"]["desired"].clone()
+    }
+
+    /// The service re-sends the delta on every update while `desired` keeps the
+    /// old variant's fields, so the report that switches variant removes them.
+    #[tokio::test]
+    async fn variant_switch_clears_the_old_fields_from_desired() {
+        let cloud = FakeCloud::new("thing", 9, "{}");
+        let manager: MultiShadowManager<ModeFlow, _, _> =
+            MultiShadowManager::new(&cloud, "thing".into(), InMemory::new());
+        let nulls = serde_json::json!({ "id": null, "version": null });
+
+        for (version, mode) in [
+            (10, r#"{"type":"managed","config":{"id":1,"version":2}}"#),
+            (11, r#"{"type":"delivered"}"#),
+        ] {
+            let delta = format!(r#"{{"version":{version},"state":{{"mode":{mode}}}}}"#);
+            manager
+                .parse_delta_from_parts(FLOW_DELTA, delta.as_bytes())
+                .await
+                .unwrap()
+                .unwrap();
+        }
+        assert_eq!(desired_of_last_update(&cloud)["mode"]["config"], nulls);
+
+        // Leftovers of a switch that was not cleaned up come without the tag.
+        let leftovers = r#"{"version":12,"state":{"mode":{"config":{"id":1,"version":2}}}}"#;
+        let (_, state, _) = manager
+            .parse_delta_from_parts(FLOW_DELTA, leftovers.as_bytes())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(state.mode, Mode::Delivered(_)));
+        assert_eq!(desired_of_last_update(&cloud)["mode"]["config"], nulls);
+    }
+
+    #[tokio::test]
+    async fn resync_clears_the_old_fields_from_desired() {
+        let cloud = FakeCloud::new(
+            "thing",
+            9,
+            r#"{"delta":{"mode":{"type":"delivered","config":{"id":1,"version":2}}}}"#,
+        );
+        let manager: MultiShadowManager<ModeFlow, _, _> =
+            MultiShadowManager::new(&cloud, "thing".into(), InMemory::new());
+        manager.get_shadow("a").await.unwrap();
+        assert_eq!(
+            desired_of_last_update(&cloud)["mode"]["config"],
+            serde_json::json!({ "id": null, "version": null })
+        );
     }
 
     /// `wait_delta` keeps waiting past messages that are not its to apply.

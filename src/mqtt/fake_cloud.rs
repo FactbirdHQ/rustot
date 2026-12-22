@@ -1,7 +1,8 @@
 //! A fake AWS IoT shadow service for tests that need messages to flow.
 //!
 //! Answers `get`, `update` and `delete` like the Device Shadow service (accepted
-//! response with the document version, the request's `clientToken` echoed)
+//! response with the document version, the request's `state` and `clientToken`
+//! echoed)
 //! and lets a test deliver arbitrary messages, e.g. the same delta twice.
 
 use core::convert::Infallible;
@@ -131,15 +132,18 @@ impl FakeCloud {
                     None
                 } else {
                     inner.version += 1;
-                    let token = serde_json::from_str::<serde_json::Value>(&body)
-                        .ok()
-                        .and_then(|v| v.get("clientToken").cloned())
-                        .unwrap_or(serde_json::Value::Null);
+                    let request =
+                        serde_json::from_str::<serde_json::Value>(&body).unwrap_or_default();
+                    let token = &request["clientToken"];
+                    let state = match &request["state"] {
+                        serde_json::Value::Null => &serde_json::json!({}),
+                        state => state,
+                    };
                     Some((
                         format!("{base}/update/accepted"),
                         format!(
-                            r#"{{"state":{{}},"clientToken":{},"version":{},"timestamp":1}}"#,
-                            token, inner.version
+                            r#"{{"state":{},"clientToken":{},"version":{},"timestamp":1}}"#,
+                            state, token, inner.version
                         ),
                     ))
                 }
